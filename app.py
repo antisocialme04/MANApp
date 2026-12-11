@@ -1,11 +1,12 @@
-import os, secrets, uuid, datetime, decimal
+import os, secrets, uuid, datetime, decimal, io, base64
+from PIL import Image, ImageOps, UnidentifiedImageError
 from flask import Flask, request, session, redirect, render_template_string, abort, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 app=Flask(__name__)
 app.secret_key=os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),MAX_CONTENT_LENGTH=128*1024)
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),MAX_CONTENT_LENGTH=3*1024*1024)
 url=os.environ.get("DATABASE_URL","sqlite:///manapp.sqlite3")
 if url.startswith("postgres://"): url=url.replace("postgres://","postgresql+psycopg://",1)
 elif url.startswith("postgresql://"): url=url.replace("postgresql://","postgresql+psycopg://",1)
@@ -13,6 +14,10 @@ db=create_engine(url,pool_pre_ping=True)
 trial=url.startswith("sqlite") and bool(os.environ.get("RENDER"))
 DEPTS=["Media","Usher","Worship team","Sound engineers","Security","Infant teachers"]
 ROLES=["member","pastor","finance","hod"]
+AGE_GROUPS=["Child (0–12)","Teen (13–17)","Youth (18–24)","Young adult (25–35)","Adult (36–59)","Senior (60+)"]
+def age_group(age):
+    if age is None: return "Not provided"
+    return AGE_GROUPS[0 if age<=12 else 1 if age<=17 else 2 if age<=24 else 3 if age<=35 else 4 if age<=59 else 5]
 LOGO="https://raw.githubusercontent.com/antisocialme04/antisocialme04.github.io/main/assets/logo.png"
 def q(sql, **p):
     with db.begin() as c:
@@ -25,6 +30,7 @@ with db.begin() as c:
     "CREATE TABLE IF NOT EXISTS churches (id TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT UNIQUE NOT NULL, expires TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, church TEXT NOT NULL REFERENCES churches(id), name TEXT NOT NULL, email TEXT NOT NULL, pw TEXT NOT NULL, role TEXT NOT NULL, dept TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, UNIQUE(church,email))",
     "CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, church TEXT NOT NULL REFERENCES churches(id), owner TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', dept TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'posted', amount BIGINT NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', response TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS profiles (user_id TEXT PRIMARY KEY REFERENCES users(id), address TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', age INTEGER, photo TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS records_church_kind ON records(church,kind)",
     "CREATE INDEX IF NOT EXISTS records_owner ON records(owner)",
     "CREATE UNIQUE INDEX IF NOT EXISTS event_registration_unique ON records(church,owner,reference) WHERE kind='registration'",
@@ -33,7 +39,7 @@ with db.begin() as c:
 def one(sql,**p):
     r=q(sql,**p); return r[0] if r else None
 def user():
-    return one("SELECT u.*,c.name AS church_name,c.code,c.expires FROM users u JOIN churches c ON u.church=c.id WHERE u.id=:id",id=session.get("uid",""))
+    return one("SELECT u.*,c.name AS church_name,c.code,c.expires,p.address,p.phone,p.age,CASE WHEN p.photo IS NOT NULL AND p.photo!=\'\' THEN 1 ELSE 0 END AS has_photo FROM users u JOIN churches c ON u.church=c.id LEFT JOIN profiles p ON p.user_id=u.id WHERE u.id=:id",id=session.get("uid",""))
 def active():
     u=user()
     if not u or u["status"]!="approved": abort(403)
@@ -190,9 +196,72 @@ def manifest():
 def icon(): return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="100" fill="#10243e"/><path d="M256 94v264M157 192h198" stroke="#e7b66d" stroke-width="36" stroke-linecap="round"/><path d="M112 382h288" stroke="white" stroke-width="18" stroke-linecap="round"/></svg>',mimetype="image/svg+xml")
 @app.get("/sw.js")
 def sw(): return Response("self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});",mimetype="application/javascript")
+
+@app.post("/profile")
+def profile():
+    u=active()
+    name=field("name")
+    address=field("address",400)
+    phone=field("phone",35)
+    if not name: return msg("Your full name is required.")
+    raw=field("age")
+    try:
+        age=int(raw) if raw else None
+        if age is not None and not 0<=age<=120: raise ValueError()
+    except ValueError: return msg("Enter an age from 0 to 120, or leave it blank.")
+    photo=None
+    f=request.files.get("photo")
+    if f and f.filename:
+        data=f.read(2*1024*1024+1)
+        if len(data)>2*1024*1024: return msg("Choose a photo smaller than 2 MB.")
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format not in ("JPEG","PNG","WEBP") or im.width*im.height>20000000: raise ValueError()
+                im=ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((512,512))
+                out=io.BytesIO()
+                im.save(out,format="JPEG",quality=85,optimize=True)
+                photo=base64.b64encode(out.getvalue()).decode("ascii")
+        except (ValueError,OSError,Image.DecompressionBombError,UnidentifiedImageError):
+            return msg("Choose a valid JPG, PNG or WebP image.")
+    if field("remove_photo")=="yes": photo=""
+    with db.begin() as c:
+        c.execute(text("UPDATE users SET name=:n WHERE id=:id AND church=:ch"),dict(n=name,id=u["id"],ch=u["church"]))
+        c.execute(text("INSERT INTO profiles(user_id,address,phone,age,photo) VALUES(:id,:a,:p,:age,COALESCE(:photo,'')) ON CONFLICT(user_id) DO UPDATE SET address=excluded.address,phone=excluded.phone,age=excluded.age,photo=COALESCE(:photo,profiles.photo)"),dict(id=u["id"],a=address,p=phone,age=age,photo=photo))
+    session["notice"]="Profile updated successfully."
+    return redirect("/#profile")
+@app.get("/profile/photo/<rid>")
+def profile_photo(rid):
+    u=active()
+    if rid!=u["id"] and u["role"]!="admin": abort(403)
+    row=one("SELECT p.photo FROM profiles p JOIN users m ON m.id=p.user_id WHERE m.id=:id AND m.church=:ch",id=rid,ch=u["church"])
+    if not row or not row["photo"]: abort(404)
+    return Response(base64.b64decode(row["photo"]),mimetype="image/jpeg")
+@app.errorhandler(413)
+def upload_too_large(e):
+    return "Upload too large. Profile photos must be smaller than 2 MB.",413
+def make_analytics(members,allr):
+    approved=[m for m in members if m["status"]=="approved"]
+    payments=[r for r in allr if r["kind"]=="payment"]
+    given=[r for r in payments if r["status"]=="approved"]
+    def bars(pairs,scale=1):
+        peak=max([v for _,v in pairs]+[1])
+        return [{"label":k,"value":format(v/scale,",.2f") if scale==100 else str(v),"pct":round(v*100/peak,1)} for k,v in pairs]
+    attendance={}
+    for r in allr:
+        if r["kind"]=="attendance": attendance[r["created"]]=attendance.get(r["created"],0)+r["amount"]
+    attendance_pairs=sorted(attendance.items())[-7:]
+    return {"total":len(members),"approved":len(approved),"pending":sum(m["status"]=="pending" for m in members),"disabled":sum(m["status"]=="disabled" for m in members),
+        "member_status":bars([(x.title(),sum(m["status"]==x for m in members)) for x in ["approved","pending","disabled"]]),
+        "ages":bars([(x,sum(age_group(m["age"])==x for m in approved)) for x in AGE_GROUPS+["Not provided"]]),
+        "departments":bars([(x,sum(m["dept"]==x for m in approved)) for x in DEPTS]+[("Unassigned",sum(not m["dept"] for m in approved))]),
+        "attendance":bars(attendance_pairs),
+        "giving":{cu:bars([(k,sum(r["amount"] for r in given if r["currency"]==cu and r["title"]==k)) for k in ["Tithe","Offering","Donation","Other"]],100) for cu in ["USD","ZWG"]},
+        "payment_status":bars([(x.title(),sum(r["status"]==x for r in payments)) for x in ["approved","pending","rejected"]])}
+
 @app.get("/")
 def home():
-    u=user(); notice=session.pop("notice",""); records=[]; members=[]; stats={}; events=[]
+    u=user(); notice=session.pop("notice",""); records=[]; members=[]; stats={}; events=[]; analytics=None
     if u and u["status"]=="approved" and u["expires"]>=today():
         c=u["church"]; role=u["role"]
         allr=q("SELECT r.*,u.name AS author FROM records r JOIN users u ON r.owner=u.id WHERE r.church=:c ORDER BY r.created DESC,r.id DESC",c=c)
@@ -200,14 +269,17 @@ def home():
             k=r["kind"]
             if k in ["announcement","highlight","event","devotional","emergency"] or r["owner"]==u["id"] or (k in ["chat","ledger"] and u["dept"] and r["dept"]==u["dept"]) or (role=="pastor" and k in ["prayer","appointment"]) or (role in ["admin","finance"] and k in ["payment","statement","ledger"]) or (role=="admin" and k in ["department","registration","attendance"]): records.append(r)
         events=[r for r in allr if r["kind"]=="event"]
-        if role=="admin": members=q("SELECT id,name,email,role,dept,status FROM users WHERE church=:c AND role!='admin' ORDER BY name",c=c)
+        if role=="admin":
+            members=q("SELECT u.id,u.name,u.email,u.role,u.dept,u.status,p.address,p.phone,p.age,CASE WHEN p.photo IS NOT NULL AND p.photo!='' THEN 1 ELSE 0 END AS has_photo FROM users u LEFT JOIN profiles p ON p.user_id=u.id WHERE u.church=:c AND u.role!='admin' ORDER BY u.name",c=c)
+            allmembers=members+[{"status":u["status"],"age":u["age"],"dept":u["dept"]}]
+            analytics=make_analytics(allmembers,allr)
         if role in ["admin","finance"]:
             stats["Members"]=one("SELECT COUNT(*) AS n FROM users WHERE church=:c AND status='approved'",c=c)["n"]
             stats["Pending payments"]=sum(r["kind"]=="payment" and r["status"]=="pending" for r in allr)
             stats["Attendance recorded"]=sum(r["amount"] for r in allr if r["kind"]=="attendance")
             for cu in ["USD","ZWG"]: stats["Approved "+cu]=format(sum(r["amount"] for r in allr if r["kind"]=="payment" and r["status"]=="approved" and r["currency"]==cu)/100,",.2f")
         else: stats={"My submissions":sum(r["owner"]==u["id"] for r in allr),"Upcoming events":len(events),"Department":u["dept"] or "Not assigned"}
-    return render_template_string(PAGE,u=u,notice=notice,records=records,members=members,stats=stats,events=events,depts=DEPTS,roles=ROLES,csrf=session["csrf"],today=today(),trial=trial,logo=LOGO)
+    return render_template_string(PAGE,u=u,notice=notice,records=records,members=members,stats=stats,events=events,depts=DEPTS,roles=ROLES,csrf=session["csrf"],today=today(),trial=trial,logo=LOGO,analytics=analytics,age_group=age_group)
 PAGE="""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#10243e"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg"><title>MANApp | Church management</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#10243e;font-family:Inter,system-ui,sans-serif;font-size:15px}header{background:#10243e;color:white;padding:16px clamp(18px,5vw,70px);display:flex;align-items:center;justify-content:space-between;gap:16px}header img{width:65px;height:48px;object-fit:contain;background:white;border-radius:8px;padding:4px}.brand{display:flex;gap:12px;align-items:center}.brand b{font-size:23px;letter-spacing:-1px}.brand small{display:block;color:#c9d7e7}main{max-width:1240px;margin:auto;padding:26px clamp(15px,4vw,45px)}h1{font-size:clamp(25px,4vw,38px);letter-spacing:-1px;margin:5px 0}h2{font-size:19px;margin:0 0 15px}p{line-height:1.6}small,.muted{color:#64758b}.hero{background:linear-gradient(110deg,#10243e,#1b4967);color:white;border-radius:24px;padding:32px;margin-bottom:22px}.hero p{color:#d4e1ec}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:20px 0}.card,.metric{background:white;border:1px solid #e2e8f0;border-radius:17px;padding:19px;box-shadow:0 4px 14px #12243c08}.metric strong{font-size:25px;display:block;margin-top:8px;overflow-wrap:anywhere}.pill{display:inline-block;border-radius:30px;padding:5px 10px;background:#e6f0f4;color:#1b4967;font-size:12px;text-transform:uppercase;font-weight:700}.warning{background:#fff3da;border:1px solid #dfbf79;padding:14px;border-radius:10px;margin:12px 0;color:#62430c}input,select,textarea,button{font:inherit;width:100%;padding:11px;border:1px solid #cdd7e2;border-radius:9px;margin:5px 0 10px;background:white;color:#10243e}textarea{min-height:75px;resize:vertical}button,.btn{border:0;background:#1b4967;color:white;font-weight:700;cursor:pointer;padding:12px;border-radius:9px;text-decoration:none;display:inline-block}button:hover,.btn:hover{background:#10243e}header button{background:#ffffff22;margin:0}details{margin:12px 0}summary{cursor:pointer;font-weight:700;padding:9px 0}nav{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}nav a{color:#1b4967;font-weight:700;text-decoration:none;padding:8px 12px;background:white;border-radius:9px}article{border-bottom:1px solid #e2e8f0;padding:15px 0;overflow-wrap:anywhere}article p{white-space:pre-wrap;margin:7px 0}footer{text-align:center;padding:28px;color:#64758b}label{font-size:13px;font-weight:650}section{scroll-margin-top:20px;margin:20px 0}@media(max-width:550px){header{padding:12px}.hero{padding:22px}.grid{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}}
 
@@ -217,6 +289,10 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
 .welcome-form{padding:36px clamp(24px,4vw,48px) 24px;display:flex;flex-direction:column;justify-content:center;min-width:0}.auth-brand{display:flex;align-items:center;gap:12px;margin-bottom:22px}.auth-brand img{width:58px;height:46px;object-fit:contain;border:1px solid #e0e7ef;border-radius:10px;padding:4px}.auth-brand b{font-size:21px;letter-spacing:-.06em;display:block}.auth-brand small{font-size:9px;letter-spacing:.13em;font-weight:700}.auth-tabs{display:flex;background:#edf2f5;border:1px solid #e4eaf0;padding:4px;border-radius:12px;gap:4px;margin-bottom:26px}.auth-tabs a{flex:1;text-align:center;text-decoration:none;padding:10px 4px;font-weight:650;font-size:14px;color:#5d7082;border-radius:8px}.auth-tabs a.selected{background:#fff;color:#183e53;box-shadow:0 2px 8px #14243a0e}.welcome-form h2{font-size:30px;line-height:1.15;letter-spacing:-.04em;margin:0 0 6px}.auth-description{font-size:14px;color:#64758b;line-height:1.5;margin:0 0 21px}.unified-form label{display:block;color:#263e50;font-size:13px;font-weight:700;margin-top:5px}.unified-form input,.unified-form select{height:47px;border:1px solid #d6e0e8;border-radius:9px;padding:12px;margin:6px 0 13px;background:#fcfdfe}.unified-form input:focus,.unified-form select:focus{outline:2px solid #5b9b9f;outline-offset:1px}.unified-form input::placeholder{color:#8a98a6}.password-wrap{position:relative}.password-wrap input{padding-right:64px}.password-wrap button{position:absolute;right:5px;top:7px;width:55px;height:44px;padding:0;margin:0;background:transparent;color:#286176;font-size:12px;border-radius:8px}.password-wrap button:hover{background:#e9f1f3}.auth-submit{display:flex;justify-content:space-between;align-items:center;background:#16495a;height:48px;border-radius:10px;margin:4px 0 0;box-shadow:0 5px 14px #16495a25}.auth-submit span{font-size:19px}.auth-hint{font-size:12px;color:#64758b;line-height:1.5;margin:13px 0 17px}.church-link{border-top:1px solid #e4eaf0;padding-top:16px;margin-top:3px}.church-link p{font-size:12px;color:#64758b;margin:0 0 3px}.church-link a{color:#17536a;font-size:14px;font-weight:750;text-decoration:none}.church-link a:hover{text-decoration:underline}.church-link a span{margin-left:5px}.auth-footer{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;border-top:1px solid #edf1f5;margin-top:23px;padding-top:13px;font-size:10px;color:#708196}.trial-note{background:#f2f6f7;color:#32596a;border-radius:8px;padding:10px;font-size:12px;margin:0 0 13px}.welcome-form a:focus-visible,.welcome-form button:focus-visible{outline:2px solid #5b9b9f;outline-offset:3px}
 @media(max-width:800px){.welcome-shell{grid-template-columns:1fr}.welcome-copy{padding:30px 25px}.welcome-copy h1{font-size:43px}.welcome-kicker{margin-top:23px}.welcome-intro{margin-bottom:14px}.benefits{display:none}.welcome-bottom{display:none}.welcome-form{padding:28px 25px}.auth-brand{display:none}body:has(.welcome-shell) main{padding:15px}.welcome-shell{border-radius:18px;min-height:0}.eyebrow{font-size:9px}.auth-tabs{margin-bottom:22px}}
 @media(prefers-reduced-motion:no-preference){.auth-submit,.auth-tabs a{transition:background .18s ease,box-shadow .18s ease}}
+
+/* Live analytics and member profiles */
+.dashboard-identity,.member-identity{display:flex;gap:16px;align-items:center}.avatar{width:44px;height:44px;border-radius:50%;object-fit:cover;flex-shrink:0;border:2px solid #dfe8ef}.avatar-large{width:70px;height:70px;border:3px solid #ffffff66}.avatar.initials{display:grid;place-items:center;background:#e3edf1;color:#1d5366;font-weight:800;font-size:20px}.avatar-large.initials{font-size:30px;background:#ffffff20;color:#fff}.avatar-preview{width:120px;height:120px;border:3px solid #d6e5eb}.avatar-preview.initials{font-size:46px}.avatar[hidden]{display:none}.section-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.section-heading h2{font-size:25px;letter-spacing:-.04em;margin:4px 0}.section-heading p{margin:4px 0 12px;font-size:13px}.section-kicker{font-size:10px;letter-spacing:.12em;font-weight:800;color:#52758a}.live-tag{font-size:11px;font-weight:650;color:#217b79;background:#e5f4ef;padding:8px 12px;border-radius:20px}.analytics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:16px}.chart-card{min-width:0;padding:22px}.chart-card h2{margin:6px 0 4px;font-size:19px;letter-spacing:-.025em}.chart-note{font-size:12px;color:#6c7b8b;margin:3px 0 19px}.chart-bars{display:grid;gap:14px;margin-top:17px}.chart-label{display:flex;justify-content:space-between;gap:10px;font-size:12px;line-height:1.35;margin-bottom:5px;color:#52677a}.chart-label b{color:#15354c;font-variant-numeric:tabular-nums;white-space:nowrap}.bar-track{height:9px;background:#edf2f6;border-radius:9px;overflow:hidden}.bar-fill{height:100%;border-radius:9px;background:#217b79}.bar-fill.gold{background:#c99042}.bar-fill.blue{background:#386b99}.membership-summary{display:flex;gap:20px;align-items:center;justify-content:space-around;flex-wrap:wrap;padding:18px 0}.ring{width:142px;height:142px;border-radius:50%;display:grid;place-items:center;flex-shrink:0}.ring>div{width:108px;height:108px;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center}.ring strong{font-size:30px;line-height:1.2}.ring small{font-size:11px}.legend{display:grid;gap:13px;flex:1;min-width:110px}.legend span{display:flex;align-items:center;gap:8px;font-size:12px;color:#536779}.legend i{width:9px;height:9px;border-radius:3px;flex-shrink:0}.legend b{margin-left:auto;color:#15354c}.vertical-chart{display:flex;align-items:flex-end;gap:9px;height:175px;margin-top:15px}.vertical-col{display:flex;flex-direction:column;align-items:center;gap:5px;flex:1;min-width:0}.vertical-col b{font-size:11px}.vertical-col small{font-size:10px;white-space:nowrap}.vertical-track{height:112px;width:min(32px,95%);background:#edf2f6;border-radius:6px;display:flex;align-items:flex-end;overflow:hidden}.vertical-track>div{width:100%;background:linear-gradient(0deg,#1a5368,#35938b);border-radius:6px}.empty-chart{background:#f4f7fa;border:1px dashed #d9e3ea;border-radius:12px;padding:28px 15px;text-align:center;color:#728394;font-size:13px}.profile-layout{display:grid;grid-template-columns:minmax(160px,230px) 1fr;gap:24px;margin-top:12px}.profile-photo-block{display:flex;flex-direction:column;align-items:flex-start;gap:8px}.profile-photo-block input[type=file]{font-size:12px;max-width:100%}.profile-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}.profile-wide{grid-column:1/-1}.profile-fields input[readonly]{background:#eef3f6;color:#677b8a}.remove-photo{display:flex;align-items:center;gap:8px}.remove-photo input{width:auto;margin:0}.save-profile{max-width:250px;background:#16495a}.profile-wide small{display:block}.member-identity{align-items:flex-start}.member-identity p{font-size:12px;margin:4px 0}.metric{border-top:3px solid #217b79}.metric:nth-child(2n){border-top-color:#d2a056}.metric strong{font-variant-numeric:tabular-nums}
+@media(max-width:700px){.analytics-grid{grid-template-columns:1fr}.profile-layout{grid-template-columns:1fr}.profile-fields{grid-template-columns:1fr}.profile-photo-block{align-items:center}.profile-wide{grid-column:auto}.save-profile{max-width:none}.avatar-large{width:52px;height:52px}.chart-card{padding:17px}.dashboard-identity{gap:10px}}
 </style></head><body><header><div class="brand"><img src="{{logo}}" alt="Chinenguo Creative Hub"><div><b>MANApp</b><small>CHINENGUO CREATIVE HUB</small></div></div>{% if u %}<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{csrf}}"><button>Sign out</button></form>{% endif %}</header><main>
 {% macro token() %}<input type="hidden" name="csrf" value="{{csrf}}">{% endmacro %}
 {% macro form(k) %}<form action="/record" method="post">{{token()}}<input type="hidden" name="kind" value="{{k}}">{% endmacro %}
@@ -269,9 +345,24 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
 <script>(function(){const b=document.getElementById('toggle-password'),p=document.getElementById('password');if(b&&p)b.addEventListener('click',function(){const show=p.type==='password';p.type=show?'text':'password';b.textContent=show?'Hide':'Show';b.setAttribute('aria-label',show?'Hide password':'Show password');b.setAttribute('aria-pressed',String(show));});})();</script>
 {% elif u.status!='approved' %}<div class="card"><h1>Account {{u.status}}</h1><p>Your church administrator must approve your account before you can enter the workspace.</p></div>
 {% elif u.expires<today %}<div class="card"><h1>Subscription expired</h1><p>Contact Chinenguo Creative Hub to renew your church's subscription.</p></div>
-{% else %}<div class="hero"><span class="pill">{{u.role}}</span><h1>Welcome, {{u.name}}</h1><p>{{u.church_name}} · {{today}} · Subscription through {{u.expires}}</p>{% if u.role=='admin' %}<p>Church invitation code: <b>{{u.code}}</b> — share with your members.</p>{% endif %}</div>
-<nav><a href="#overview">Overview</a><a href="#actions">Services</a><a href="#updates">Updates & records</a>{% if u.role=='admin' %}<a href="#members">Members</a>{% endif %}</nav>
-<section id="overview"><div class="stats">{% for k,v in stats.items() %}<div class="metric"><small>{{k}}</small><strong>{{v}}</strong></div>{% endfor %}</div></section>
+{% else %}<div class="hero dashboard-hero"><div class="dashboard-identity">{% if u.has_photo %}<img class="avatar avatar-large" src="/profile/photo/{{u.id}}" alt="Your profile photo">{% else %}<div class="avatar avatar-large initials">{{u.name[:1]|upper}}</div>{% endif %}<div><span class="pill">{{u.role}}</span><h1>Welcome, {{u.name}}</h1></div></div><p>{{u.church_name}} · {{today}} · Subscription through {{u.expires}}</p>{% if u.role=='admin' %}<p>Church invitation code: <b>{{u.code}}</b> — share with your members.</p>{% endif %}</div>
+<nav><a href="#overview">Overview</a><a href="#profile">My profile</a><a href="#actions">Services</a><a href="#updates">Updates & records</a>{% if u.role=='admin' %}<a href="#members">Members</a>{% endif %}</nav>
+{% macro chart(rows,style='teal',empty='No records yet') %}<div class="chart-bars">{% for item in rows %}<div class="chart-row"><div class="chart-label"><span>{{item.label}}</span><b>{{item.value}}</b></div><div class="bar-track"><div class="bar-fill {{style}}" style="width:{{item.pct}}%"></div></div></div>{% else %}<p class="empty-chart">{{empty}}</p>{% endfor %}</div>{% endmacro %}
+<section id="overview">
+{% if analytics %}<div class="section-heading"><div><div class="section-kicker">CHURCH INTELLIGENCE</div><h2>Analytics overview</h2><p class="muted">Live figures from your church records · {{today}}</p></div><span class="live-tag">● Database records</span></div>{% endif %}
+<div class="stats">{% for k,v in stats.items() %}<div class="metric"><small>{{k}}</small><strong>{{v}}</strong></div>{% endfor %}</div>
+{% if analytics %}<div class="analytics-grid">
+<div class="card chart-card"><div class="section-kicker">PEOPLE</div><h2>Membership status</h2><div class="membership-summary"><div class="ring" style="background:conic-gradient(#217b79 0% {{analytics.approved*100/(analytics.total or 1)}}%,#e6b46e {{analytics.approved*100/(analytics.total or 1)}}% {{(analytics.approved+analytics.pending)*100/(analytics.total or 1)}}%,#cdd8e2 {{(analytics.approved+analytics.pending)*100/(analytics.total or 1)}}% 100%)"><div><strong>{{analytics.total}}</strong><small>Total accounts</small></div></div><div class="legend"><span><i style="background:#217b79"></i>Approved <b>{{analytics.approved}}</b></span><span><i style="background:#e6b46e"></i>Pending <b>{{analytics.pending}}</b></span><span><i style="background:#cdd8e2"></i>Disabled <b>{{analytics.disabled}}</b></span></div></div></div>
+<div class="card chart-card"><div class="section-kicker">ENGAGEMENT</div><h2>Attendance trend</h2><p class="chart-note">Last 7 recorded dates · total attendance per entry date</p>{% if analytics.attendance %}<div class="vertical-chart">{% for a in analytics.attendance %}<div class="vertical-col"><b>{{a.value}}</b><div class="vertical-track"><div style="height:{{a.pct}}%"></div></div><small>{{a.label[5:]}}</small></div>{% endfor %}</div>{% else %}<p class="empty-chart">No attendance records yet. Record a service to see the chart.</p>{% endif %}</div>
+<div class="card chart-card"><div class="section-kicker">STEWARDSHIP · USD</div><h2>Approved giving in USD</h2><p class="chart-note">All recorded approved payments by category</p>{{chart(analytics.giving.USD,'teal')}}</div>
+<div class="card chart-card"><div class="section-kicker">STEWARDSHIP · ZiG</div><h2>Approved giving in ZiG</h2><p class="chart-note">ZWG · separate currency totals</p>{{chart(analytics.giving.ZWG,'gold')}}</div>
+<div class="card chart-card"><div class="section-kicker">DEMOGRAPHICS</div><h2>Age groups</h2><p class="chart-note">Approved accounts · based on profile ages</p>{{chart(analytics.ages,'blue')}}</div>
+<div class="card chart-card"><div class="section-kicker">MINISTRY TEAMS</div><h2>Department distribution</h2><p class="chart-note">Approved accounts by assigned department</p>{{chart(analytics.departments,'teal')}}</div>
+<div class="card chart-card"><div class="section-kicker">FINANCE WORKFLOW</div><h2>Payment review status</h2><p class="chart-note">Number of submissions, not monetary value</p>{{chart(analytics.payment_status,'blue')}}</div>
+</div>{% endif %}</section>
+<section id="profile" class="card profile-card"><div class="section-heading"><div><div class="section-kicker">PERSONAL ACCOUNT</div><h2>My profile</h2><p class="muted">Update your contact details and profile picture.</p></div><span class="pill">{{age_group(u.age)}}</span></div>
+<form action="/profile" method="post" enctype="multipart/form-data">{{token()}}<div class="profile-layout"><div class="profile-photo-block">{% if u.has_photo %}<img class="avatar avatar-preview" id="photo-preview" src="/profile/photo/{{u.id}}" alt="Your current profile photo">{% else %}<div class="avatar avatar-preview initials" id="photo-placeholder">{{u.name[:1]|upper}}</div><img class="avatar avatar-preview" id="photo-preview" alt="Selected profile photo" hidden>{% endif %}<label for="profile-photo">Upload profile picture</label><input type="file" id="profile-photo" name="photo" accept="image/jpeg,image/png,image/webp"><small>JPG, PNG or WebP · max 2 MB</small>{% if u.has_photo %}<label class="remove-photo"><input type="checkbox" name="remove_photo" value="yes"> Remove current photo</label>{% endif %}</div><div class="profile-fields"><label>Full name<input name="name" value="{{u.name}}" maxlength="200" required></label><label>Phone number<input type="tel" name="phone" value="{{u.phone or ''}}" placeholder="+263 ..." maxlength="35"></label><label>Age in years<input type="number" name="age" value="{{u.age if u.age is not none else ''}}" min="0" max="120" id="profile-age"></label><label>Age group<input id="profile-group" value="{{age_group(u.age)}}" readonly></label><label class="profile-wide">Address<textarea name="address" maxlength="400" placeholder="Your residential address">{{u.address or ''}}</textarea></label><label class="profile-wide">Email address<input value="{{u.email}}" readonly></label><div class="profile-wide"><button class="save-profile">Save profile changes</button><small>Age group is calculated from your age. Contact details are visible to you and your church administrator.</small></div></div></div></form></section>
+<script>(function(){const p=document.getElementById('profile-photo'),img=document.getElementById('photo-preview'),placeholder=document.getElementById('photo-placeholder'),age=document.getElementById('profile-age'),group=document.getElementById('profile-group');let src;if(p&&img)p.addEventListener('change',()=>{if(!p.files[0])return;if(p.files[0].size>2097152){p.value='';alert('Choose a photo smaller than 2 MB.');return;}if(src)URL.revokeObjectURL(src);src=URL.createObjectURL(p.files[0]);img.src=src;img.hidden=false;if(placeholder)placeholder.hidden=true;});if(age&&group)age.addEventListener('input',()=>{const n=Number(age.value);group.value=age.value===''?'Not provided':n<=12?'Child (0–12)':n<=17?'Teen (13–17)':n<=24?'Youth (18–24)':n<=35?'Young adult (25–35)':n<=59?'Adult (36–59)':'Senior (60+)';});})();</script>
 <section id="actions"><h2>Quick actions</h2><div class="grid">
 <div class="card"><h2>Giving & payments</h2>{{form('payment')}}<label>Category<select name="title"><option>Tithe</option><option>Offering</option><option>Donation</option><option>Other</option></select></label>{{currencies()}}{{textfield('reference','External transaction reference')}}{{bodyfield('Payment method / reconciliation details')}}<small>Record a payment already sent via bank, cash or mobile money. Finance checks it before issuing a receipt.</small><button>Submit payment record</button></form></div>
 <div class="card"><h2>Pastoral care</h2>{{form('prayer')}}{{bodyfield('Private prayer request')}}<button>Send to pastors</button></form><details><summary>Book one on one</summary>{{form('appointment')}}{{textfield('title','Preferred date and time')}}{{bodyfield('Reason / availability')}}<button>Request appointment</button></form></details></div>
@@ -282,7 +373,7 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
 {% if u.role=='hod' %}<div class="card"><h2>Department ledger</h2>{{form('ledger')}}<label>Type<select name="title"><option>Income</option><option>Expense</option></select></label>{{currencies()}}{{bodyfield('Description / reference')}}<button>Save ledger entry</button></form></div>{% endif %}
 {% if u.role=='finance' %}<div class="card"><h2>Weekly statement</h2><p>Publish the last 7 days of approved giving to finance and administration. Review on Friday or Saturday.</p>{{form('statement')}}<button>Generate and send statement</button></form></div>{% endif %}
 </div></section>
-{% if u.role=='admin' %}<section id="members" class="card"><h2>Member management</h2>{% for m in members %}<article><b>{{m.name}}</b> · {{m.email}} <span class="pill">{{m.status}}</span><form method="post" action="/member">{{token()}}<input type="hidden" name="id" value="{{m.id}}"><div class="grid"><label>Role<select name="role">{% for r in roles %}<option {% if m.role==r %}selected{% endif %}>{{r}}</option>{% endfor %}</select></label><label>Department<select name="dept"><option value="">None</option>{% for d in depts %}<option {% if m.dept==d %}selected{% endif %}>{{d}}</option>{% endfor %}</select></label><label>Status<select name="status">{% for s in ['approved','pending','disabled'] %}<option {% if m.status==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label></div><button>Update member</button></form></article>{% else %}<p>No members registered yet.</p>{% endfor %}</section>{% endif %}
+{% if u.role=='admin' %}<section id="members" class="card"><h2>Member management</h2>{% for m in members %}<article><div class="member-identity">{% if m.has_photo and m.status=="approved" %}<img class="avatar" src="/profile/photo/{{m.id}}" alt="">{% else %}<div class="avatar initials">{{m.name[:1]|upper}}</div>{% endif %}<div><b>{{m.name}}</b><p class="muted">{{m.email}} · {{m.phone or "No phone provided"}}</p><span class="pill">{{m.status}}</span> <span class="pill">{{age_group(m.age)}}</span>{% if m.address %}<p class="muted">Address: {{m.address}}</p>{% endif %}</div></div><form method="post" action="/member">{{token()}}<input type="hidden" name="id" value="{{m.id}}"><div class="grid"><label>Role<select name="role">{% for r in roles %}<option {% if m.role==r %}selected{% endif %}>{{r}}</option>{% endfor %}</select></label><label>Department<select name="dept"><option value="">None</option>{% for d in depts %}<option {% if m.dept==d %}selected{% endif %}>{{d}}</option>{% endfor %}</select></label><label>Status<select name="status">{% for s in ['approved','pending','disabled'] %}<option {% if m.status==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label></div><button>Update member</button></form></article>{% else %}<p>No members registered yet.</p>{% endfor %}</section>{% endif %}
 <section id="updates" class="card"><h2>Updates, notifications & records</h2><p class="muted">Live database records. Refresh to check for new updates and decisions.</p>{% for r in records %}<article><span class="pill">{{r.kind}} · {{r.status}}</span><h3>{{r.title}}</h3><small>{{r.author}} · {{r.created}} {% if r.dept %}· {{r.dept}}{% endif %}</small><p>{{r.body}}</p>{% if r.currency %}<b>{{r.currency}} {{'%.2f'|format(r.amount/100)}}</b>{% endif %}{% if r.kind=='attendance' %}<b>{{r.amount}} attendees</b>{% endif %}{% if r.reference and r.kind=='payment' %}<p>Reference: {{r.reference}}</p>{% endif %}{% if r.response %}<p><b>Reply:</b> {{r.response}}</p>{% endif %}{% if r.kind=='payment' and r.status=='approved' %}<a class="btn" href="/receipt/{{r.id}}">View / print receipt</a>{% endif %}
 {% if r.status=='pending' and ((r.kind=='payment' and u.role in ['admin','finance']) or (r.kind=='department' and u.role=='admin') or (r.kind in ['prayer','appointment'] and u.role=='pastor')) %}<form action="/review" method="post">{{token()}}<input type="hidden" name="id" value="{{r.id}}"><label>Decision<select name="status"><option value="approved">Approve / respond</option><option value="rejected">Reject</option></select></label><label>Reply / reconciliation note<textarea name="response"></textarea></label><button>Save decision</button></form>{% endif %}</article>{% else %}<p>No records yet. New activity will appear here.</p>{% endfor %}</section>
 {% endif %}</main><footer>MANApp · A product of Chinenguo Creative Hub · Zimbabwe</footer><script>if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});</script></body></html>"""
