@@ -1,0 +1,9 @@
+# MANApp — Chinenguo Creative Hub
+
+Multi-church church management pilot. No seeded accounts or data. The first administrator creates a church and shares its invite code. Members and pastors join with approval; administrators assign finance/HOD roles. Install on Android through Chrome's Add to Home Screen if offered. No native APK is included.
+
+## Run locally
+Python 3.11+; `pip install -r requirements.txt`; `python app.py`; open http://localhost:8000. SQLite persists locally in manapp.sqlite3. For production, configure DATABASE_URL to a dedicated PostgreSQL instance and set a strong random SECRET_KEY, PLATFORM_KEY (used only by the operator to set subscription expiry via POST /subscription with valid CSRF, code and expires), TLS and backups. Never commit credentials.
+
+## Pilot limitations
+Render free filesystem is ephemeral; do not enter real or sensitive information until durable production storage is configured. Giving is manual reconciliation only: no money is moved. Receipts are printable acknowledgements. Weekly statements are manually generated; push notifications, automated billing, receipt email, media upload, gateway certification, and native APK remain to be implemented. Security and privacy review, rate limiting, audit logs, recovery, and full acceptance testing are required before production.
