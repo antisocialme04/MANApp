@@ -1,0 +1,2 @@
+# Android pilot
+The app is an online WebView companion for the MANApp Render deployment. Requires internet. Build using Gradle 8.9 and Android SDK 35, or download the MANApp-Android-debug artifact from a successful Android APK GitHub Actions run. Debug APK is for testing only. QR camera availability varies by WebView; use Chrome PWA or printed code fallback. Print features are best in Chrome. No device test has been completed. Never use real member data until production security and storage review.

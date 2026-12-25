@@ -5,6 +5,7 @@ from flask import request, session, abort, redirect, render_template_string, Res
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 import qrcode
+from PIL import Image, ImageDraw
 
 def register_hub(app, db, q, one, active, user, field, today, uid, msg):
     with db.begin() as c:
@@ -40,6 +41,15 @@ def register_hub(app, db, q, one, active, user, field, today, uid, msg):
             return "'"+s if s.lstrip().startswith(("=","+","-","@")) else s
         w.writerows([[safe(v) for v in row] for row in rows])
         return Response("\ufeff"+f.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename="+name+".csv"})
+    @app.get("/hub/icon/<int:size>.png")
+    def hub_icon(size):
+        if size not in (192,512): abort(404)
+        im=Image.new("RGB",(size,size),"#10243e")
+        d=ImageDraw.Draw(im)
+        d.rounded_rectangle((size*.46,size*.22,size*.54,size*.74),radius=int(size*.035),fill="#e7b66d")
+        d.rounded_rectangle((size*.30,size*.38,size*.70,size*.46),radius=int(size*.035),fill="#e7b66d")
+        out=io.BytesIO(); im.save(out,format="PNG"); out.seek(0)
+        return send_file(out,mimetype="image/png")
     @app.get("/hub")
     def church_hub():
         u=active(); c=u["church"]; search=request.args.get("q","")[:100].strip()
@@ -69,7 +79,7 @@ def register_hub(app, db, q, one, active, user, field, today, uid, msg):
         elif action=="publish":
             if not staff(u): abort(403)
             kind=field("kind"); title=field("title")
-            if kind not in ("sermon","bulletin","broadcast","group","campaign","scripture","reminder","event") or not title: abort(400)
+            if kind not in ("sermon","bulletin","broadcast","group","campaign","scripture","reminder","event","announcement") or not title: abort(400)
             q("INSERT INTO hub_items(id,church,kind,title,body,link,day,created) VALUES(:id,:c,:k,:t,:b,:l,:d,:dt)",id=uid(),c=c,k=kind,t=title,b=field("body",4000),l=safe_link(field("link",1000)),d=valid_date(field("day")),dt=today())
         elif action=="join":
             item=one("SELECT * FROM hub_items WHERE id=:id AND church=:c AND kind IN ('group','event')",id=field("item"),c=c)
@@ -141,9 +151,8 @@ def register_hub(app, db, q, one, active, user, field, today, uid, msg):
     def public_church(church_id):
         s=one("SELECT s.*,c.name FROM church_site s JOIN churches c ON c.id=s.church WHERE s.church=:id AND s.published=1",id=church_id)
         if not s: abort(404)
-        items=q("SELECT kind,title,body,link,day FROM hub_items WHERE church=:c AND kind IN ('sermon','bulletin','broadcast','event','campaign','scripture') ORDER BY created DESC",c=church_id)
-        announcements=q("SELECT kind,title,body,created AS day,'' AS link FROM records WHERE church=:c AND kind IN ('announcement','event') AND status='posted' ORDER BY created DESC",c=church_id)
-        return render_template_string(PUBLIC,s=s,items=items+announcements)
+        items=q("SELECT kind,title,body,link,day FROM hub_items WHERE church=:c AND kind IN ('sermon','bulletin','broadcast','event','campaign','scripture','announcement') ORDER BY created DESC",c=church_id)
+        return render_template_string(PUBLIC,s=s,items=items)
 
 STYLE="""<meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=theme-color content="#10243e"><title>MANApp | Church hub</title><style>*{box-sizing:border-box}body{margin:0;background:#f2f5fa;color:#142b44;font:15px system-ui,sans-serif}header{background:#10243e;color:white;padding:18px max(18px,5vw);display:flex;justify-content:space-between;align-items:center}header a{color:white}main{max-width:1150px;padding:22px 16px;margin:auto}h1{font-size:clamp(27px,5vw,40px);margin:8px 0}h2{font-size:20px}h3{margin:8px 0}p{line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}a{color:#24586e}nav{display:flex;gap:9px;flex-wrap:wrap;margin:20px 0}nav a,.btn,button{display:inline-block;background:#1b4967;color:white;padding:11px 15px;border:0;border-radius:9px;text-decoration:none;font:inherit;font-weight:650;cursor:pointer}section,.card{background:white;border:1px solid #dce5ef;border-radius:16px;padding:19px;margin:14px 0;scroll-margin-top:20px}.hero{background:linear-gradient(135deg,#10243e,#235b68);color:white;padding:26px;border-radius:20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px}.grid .card{margin:0}input,textarea,select{font:inherit;display:block;width:100%;border:1px solid #bacbd8;border-radius:9px;padding:11px;margin:5px 0 13px}label{font-weight:650}textarea{min-height:80px}small{color:#617487}.tag{display:inline-block;background:#edf3f6;color:#23566e;padding:4px 8px;border-radius:9px;text-transform:uppercase;font-size:11px;font-weight:750}article{border-top:1px solid #e1e7ee;padding:13px 0}.inline{display:inline}.inline button{padding:8px 12px}footer{text-align:center;color:#617487;padding:30px}video{max-width:100%;border-radius:12px}details{margin:10px 0}summary{cursor:pointer;font-weight:650}@media print{header,footer,nav,.no-print{display:none}body{background:white}}</style>"""
 HEADER="""<header><b>✚ MANApp <small style="color:#e7b66d"> / CHINENGUO</small></b><a href="/">Dashboard</a></header>"""
@@ -152,7 +161,7 @@ FORM="""{% macro start(action) %}<form method="post" action="/hub/action"><input
 HUB=STYLE+HEADER+FORM+"""<main><div class="hero"><small style="color:#e7b66d">CHURCH COMMUNITY</small><h1>{{u.church_name}}</h1><p>Welcome, {{u.name}}. Your church, wherever you are.</p></div>{% if notice %}<section role="status">{{notice}}</section>{% endif %}
 <nav><a href="#profile">My ID</a><a href="#media">Media & events</a><a href="#care">Knock for help</a><a href="#giving">Giving</a><a href="#attendance">Attendance</a>{% if u.role=='admin' %}<a href="#directory">Directory</a><a href="#website">Website</a>{% endif %}</nav>
 <section id="profile"><h2>My church profile</h2><p>Family: {{me.family or 'Not provided'}} · Membership: {{me.membership or 'active'}}</p><a class="btn" href="/hub/id/{{u.id}}">View / print QR ID card</a> <a class="btn" href="/hub/member/{{u.id}}">Family & baptism details</a></section>
-{% if staff %}<section><h2>Publish to your community</h2><p>Post content to members. Sermons, bulletins, events, broadcasts, campaigns and scripture are also visible on the public website when published. Never publish confidential information.</p>{{start('publish')}}<label>Type<select name="kind">{% for k in ['sermon','bulletin','broadcast','group','campaign','scripture','reminder','event'] %}<option>{{k}}</option>{% endfor %}</select></label><label>Title<input name="title" required maxlength="200"></label><label>Description<textarea name="body"></textarea></label><label>External HTTPS video / giving / resource link (optional)<input type="url" name="link" placeholder="https://"></label><label>Event or service date (optional)<input type="date" name="day"></label><button>Publish</button></form><h3>Today's birthdays & anniversaries</h3>{% for n in notices %}<p>{{n.name}} — {% if n.birthday and n.birthday[5:]==today[5:] %}Birthday {% endif %}{% if n.anniversary and n.anniversary[5:]==today[5:] %}Anniversary{% endif %}</p>{% else %}<p>No registered celebrations today.</p>{% endfor %}</section>{% endif %}
+{% if staff %}<section><h2>Publish to your community</h2><p>Post content to members. Sermons, bulletins, events, broadcasts, campaigns and scripture are also visible on the public website when published. Never publish confidential information.</p>{{start('publish')}}<label>Type<select name="kind">{% for k in ['sermon','bulletin','broadcast','group','campaign','scripture','reminder','event','announcement'] %}<option>{{k}}</option>{% endfor %}</select></label><label>Title<input name="title" required maxlength="200"></label><label>Description<textarea name="body"></textarea></label><label>External HTTPS video / giving / resource link (optional)<input type="url" name="link" placeholder="https://"></label><label>Event or service date (optional)<input type="date" name="day"></label><button>Publish</button></form><h3>Today's birthdays & anniversaries</h3>{% for n in notices %}<p>{{n.name}} — {% if n.birthday and n.birthday[5:]==today[5:] %}Birthday {% endif %}{% if n.anniversary and n.anniversary[5:]==today[5:] %}Anniversary{% endif %}</p>{% else %}<p>No registered celebrations today.</p>{% endfor %}</section>{% endif %}
 <section id="media"><h2>Media, groups & upcoming events</h2><div class="grid">{% for i in items %}<div class="card"><span class="tag">{{i.kind}}</span><h3>{{i.title}}</h3><small>{{i.day or i.created}}</small><p>{{i.body}}</p>{% if i.link %}<a href="{{i.link}}" target="_blank" rel="noopener noreferrer">Open external resource</a>{% endif %}{% if i.kind in ['group','event'] %}<p>{{i.joined}} registered</p>{{start('leave' if i.mine else 'join')}}<input type="hidden" name="item" value="{{i.id}}"><button>{{'Leave' if i.mine else 'Join / register'}}</button></form>{% endif %}{% if staff %}{{start('delete')}}<input type="hidden" name="item" value="{{i.id}}"><button>Remove post</button></form>{% endif %}</div>{% else %}<p>No posts yet.</p>{% endfor %}</div><p><small>Broadcasts use external streaming links. Push notifications, SMS and automatic scheduling are not connected.</small></p></section>
 <section id="care"><h2>Knock for Help</h2><p>Send a private request to church administration and pastors. This is not an emergency service.</p>{{start('help')}}<label>Message<textarea name="body" required></textarea></label><button>Send privately</button></form>{% for h in help_rows %}<article><b>{{h.name}}</b> <small>{{h.created}}</small><p>{{h.body}}</p>{% if h.reply %}<p><b>Leadership reply:</b> {{h.reply}}</p>{% endif %}{% if staff %}{{start('reply')}}<input type="hidden" name="id" value="{{h.id}}"><label>Private reply<textarea name="reply" required></textarea></label><button>Reply</button></form>{% endif %}</article>{% endfor %}</section>
 <section id="giving"><h2>Giving statements</h2><p>Export approved tithes, offerings and donations. USD and ZWG are recorded separately. Payment records are manually reconciled; no funds are processed by MANApp.</p><a class="btn" href="/hub/export/giving">Download giving history CSV</a> <a href="/#actions">Submit giving reference</a></section>

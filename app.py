@@ -191,7 +191,7 @@ def receipt(rid):
 def health(): return jsonify(status="ok",database="sqlite" if url.startswith("sqlite") else "postgres")
 @app.get("/manifest.webmanifest")
 def manifest():
-    return jsonify(name="MANApp Church Management",short_name="MANApp",start_url="/",display="standalone",background_color="#f3f6fa",theme_color="#10243e",icons=[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}])
+    return jsonify(name="MANApp Church Management",short_name="MANApp",start_url="/",display="standalone",background_color="#f3f6fa",theme_color="#10243e",icons=[{"src":"/hub/icon/192.png","sizes":"192x192","type":"image/png"},{"src":"/hub/icon/512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"}])
 @app.get("/icon.svg")
 def icon(): return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="100" fill="#10243e"/><path d="M256 94v264M157 192h198" stroke="#e7b66d" stroke-width="36" stroke-linecap="round"/><path d="M112 382h288" stroke="white" stroke-width="18" stroke-linecap="round"/></svg>',mimetype="image/svg+xml")
 @app.get("/sw.js")
