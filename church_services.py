@@ -74,15 +74,48 @@ def register_services(app,db,q,one,active,field,today,uid,money):
         ]: c.execute(text(sql))
     def notify_items(u):
         day=today(); date=datetime.date.fromisoformat(day); verse=VERSES[date.toordinal()%len(VERSES)]
-        items=[dict(id="scripture:"+day,title="Daily scripture · "+verse[0],body=verse[1],day=day)]
-        for r in q("SELECT id,title,kind,day,created FROM hub_items WHERE church=:c AND ((kind IN ('event','broadcast','reminder') AND day>=:d AND day<=:end) OR (kind IN ('announcement','scripture','bulletin') AND created>=:start)) ORDER BY day,created",c=u["church"],d=day,end=(date+datetime.timedelta(days=3)).isoformat(),start=(date-datetime.timedelta(days=7)).isoformat()):
-            items.append(dict(id="hub:"+r["id"],title=r["kind"].title()+": "+r["title"],body="Scheduled "+r["day"] if r["day"] else "New church update",day=r["day"] or r["created"]))
-        for r in q("SELECT id,title,kind,created FROM records WHERE church=:c AND kind IN ('announcement','emergency','devotional','event') AND status='posted' AND created>=:start ORDER BY created DESC",c=u["church"],start=(date-datetime.timedelta(days=7)).isoformat()):
-            items.append(dict(id="record:"+r["id"],title=r["title"],body=r["kind"].title()+" · open dashboard for details",day=r["created"]))
-        d=one("SELECT birthday,anniversary FROM member_details WHERE user_id=:m",m=u["id"]) or {}
+        recent=(date-datetime.timedelta(days=14)).isoformat()
+        items=[]
+        def add(id,title,body,when,kind,link):
+            items.append(dict(id=id,title=title,body=body,day=when,kind=kind,link=link))
+        c=u["church"]; mid=u["id"]; role=u["role"]; dept=u["dept"]
+        for r in q("SELECT id,title,kind,day,created FROM hub_items WHERE church=:c AND (created>=:start OR (kind IN ('event','broadcast','reminder') AND day>=:d AND day<=:end)) ORDER BY created DESC,id DESC",c=c,d=day,end=(date+datetime.timedelta(days=3)).isoformat(),start=recent):
+            add("hub:"+r["id"],r["kind"].title()+": "+r["title"],"New church update"+(" · "+r["day"] if r["day"] else ""),r["created"],"announcement","/hub#media")
+        for r in q("SELECT id,title,kind,created,owner,dept,status,response FROM records WHERE church=:c AND created>=:start ORDER BY created DESC,id DESC",c=c,start=recent):
+            k=r["kind"]; own=r["owner"]==mid
+            if k in ("announcement","emergency","devotional","event","highlight") and r["status"]=="posted" and not own:
+                add("record:"+r["id"],r["title"],"New "+k+" from church leadership",r["created"],"announcement","/#updates")
+            if k=="chat" and dept and r["dept"]==dept and not own:
+                add("chat:"+r["id"],"New department message","A message is available in your department.",r["created"],"message","/#updates")
+            can_review=(role=="admin" and k in ("department","payment")) or (role=="finance" and k in ("payment","statement","ledger")) or (role=="pastor" and k in ("prayer","appointment"))
+            if can_review and r["status"]=="pending" and not own:
+                add("review:"+r["id"],"Pending "+k.replace("_"," ")+" request","A request needs your attention.",r["created"],"approval","/#updates")
+            if own and k in ("department","payment","prayer","appointment","statement","ledger") and (r["status"] in ("approved","rejected") or r["response"]):
+                revision=hashlib.sha256((r["status"]+"|"+(r["response"] or "")).encode()).hexdigest()[:16]
+                add("decision:"+r["id"]+":"+revision,"Request updated","Your "+k+" request has a new status or response.",r["created"],"message","/#updates")
+        if role=="admin":
+            for r in q("SELECT id FROM users WHERE church=:c AND status='pending' ORDER BY id",c=c):
+                add("member:"+r["id"],"New membership approval","A member is waiting for administrator approval.",day,"approval","/#members")
+        if role in ("admin","pastor"):
+            for r in q("SELECT id,created FROM hub_help WHERE church=:c AND member!=:m AND reply='' AND created>=:start ORDER BY created DESC,id DESC",c=c,m=mid,start=recent):
+                add("help:"+r["id"],"New private help request","Open the secure care inbox to read it.",r["created"],"message","/hub#care")
+        for r in q("SELECT id,created,reply FROM hub_help WHERE church=:c AND member=:m AND reply!='' AND created>=:start",c=c,m=mid,start=recent):
+            revision=hashlib.sha256(r["reply"].encode()).hexdigest()[:16]
+            add("reply:"+r["id"]+":"+revision,"New pastoral reply","Leadership responded to your private request.",r["created"],"message","/hub#care")
+        d=one("SELECT birthday,anniversary FROM member_details WHERE user_id=:m",m=mid) or {}
         for k,label in [("birthday","Happy birthday!"),("anniversary","Happy anniversary!")]:
-            if d.get(k) and d[k][5:]==day[5:]: items.append(dict(id=k+":"+day,title=label,body="Your MANApp church community wishes you a blessed day.",day=day))
+            if d.get(k) and d[k][5:]==day[5:]: add(k+":"+day,label,"Your MANApp church community wishes you a blessed day.",day,"announcement","/services#alerts")
+        add("scripture:"+day,"Daily scripture · "+verse[0],verse[1],day,"scripture","/services#alerts")
         return items
+
+    @app.get("/api/notifications")
+    def notifications_feed():
+        u=active()
+        seen={r["alert"] for r in q("SELECT alert FROM alert_seen WHERE member=:m",m=u["id"])}
+        unread=[i for i in notify_items(u) if i["id"] not in seen]
+        # Return generic event metadata only, not private message content or account names.
+        return jsonify({"unread":len(unread),"items":[{"id":i["id"],"kind":i["kind"]} for i in unread],"account":u["id"]})
+
     def apply_status(row,data):
         status=verified_status(data,row)
         # Never credit pending, disputed or refunded funds. A later authenticated reversal removes approval.
@@ -223,7 +256,7 @@ def register_services(app,db,q,one,active,field,today,uid,money):
 
 FORM="""{% macro start(action) %}<form method="post" action="/services/action"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="{{action}}">{% endmacro %}"""
 SERVICES=STYLE+HEADER+FORM+"""<main><div class="hero"><small style="color:#ff6670">CONNECTED CHURCH</small><h1>Giving, alerts & live rooms</h1><p>{{u.church_name}} · {{u.name}}</p></div>{% if notice %}<section role="status">{{notice}}</section>{% endif %}<nav><a href="/hub">Church hub</a><a href="#alerts">Alerts</a><a href="#give">Online giving</a><a href="#watch">Watch & meet</a></nav>
-<section id="alerts"><h2>Notifications & daily scripture</h2><p>Daily scripture (World English Bible), service reminders and church news are generated automatically in this inbox. Only you see your personal celebrations.</p>{{start('read')}}<button>Mark all as read</button></form>{% for i in alerts %}<article><span class="tag">{{'Read' if i.id in seen else 'New'}}</span><h3>{{i.title}}</h3><p>{{i.body}}</p><small>{{i.day}}</small></article>{% endfor %}
+<section id="alerts"><h2>Notification centre</h2><p>New messages, approvals and church updates appear here automatically. Use the sound button in the top bar to enable or mute alerts.</p><p>Daily scripture (World English Bible), service reminders and church news are generated automatically in this inbox. Only you see your personal celebrations.</p>{{start('read')}}<button>Mark all as read</button></form>{% for i in alerts %}<article><span class="tag">{{'Read' if i.id in seen else 'New'}}</span><h3>{{i.title}}</h3><p>{{i.body}}</p><small>{{i.day}}</small> <a href="{{i.link}}">Open</a></article>{% endfor %}
 <h3>Notification preferences</h3>{{start('sms')}}<label>Mobile number<input name="phone" value="{{prefs.phone or ''}}" placeholder="+263..."></label><label>SMS daily updates<select name="consent"><option value="no">Off</option><option value="yes" {% if prefs.sms %}selected{% endif %}>Opt in</option></select></label><button>Save SMS preference</button></form><small>{{'SMS provider configured; delivery requires the scheduled worker.' if sms_ready else 'SMS provider not activated. No messages will be sent.'}}</small>
 {% if vapid %}<p><button type="button" id="push-on">Enable web push on this device</button></p>{{start('push_off')}}<button>Disable web push</button></form><p id="push-status" role="status"></p>{% else %}<p>Web push not activated; in-app alerts work now.</p>{% endif %}</section>
 <section id="give"><h2>Secure online giving</h2>{% if gateway %}<p>Paynow hosted checkout · USD. Confirm the church name and amount before paying. Payment methods depend on the church's merchant account.</p><form method="post" action="/gateway/paynow/start"><input type="hidden" name="csrf" value="{{csrf}}"><label>Giving type<select name="category"><option>Tithe</option><option>Offering</option><option>Donation</option><option>Other</option></select></label><label>USD amount<input type="number" name="amount" min="0.01" step="0.01" required></label><button>Continue to Paynow</button></form>{% else %}<p>Online checkout is disabled until this church has its own verified merchant account, production database and secure configuration. No real funds are collected.</p>{% endif %}<a class="btn" href="/hub/export/giving">Download approved giving statement</a> <a href="/#actions">Manual giving records</a>{% for g in gifts %}<article><b>{{g.category}} · USD {{'%.2f'|format(g.amount/100)}}</b><p>{{g.name}} · {{g.status}}</p><small>{{g.reference}}</small>{% if gateway and g.poll %}<form method="post" action="/gateway/paynow/check"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="reference" value="{{g.reference}}"><button>Verify payment status</button></form>{% endif %}{% if gateway and g.checkout and g.status=='created' and g.member==u.id %}<a href="{{g.checkout}}" rel="noopener noreferrer">Resume checkout</a>{% endif %}</article>{% endfor %}</section>
