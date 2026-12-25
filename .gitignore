@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.sqlite3
+.env
+.env.*
+android/.gradle/
+android/**/build/
+android/local.properties
+*.jks
+*.keystore

@@ -50,7 +50,7 @@ def csrf():
 @app.before_request
 def guard():
     if "csrf" not in session: session["csrf"]=secrets.token_hex(24)
-    if request.method=="POST": csrf()
+    if request.method=="POST" and request.endpoint!="paynow_result": csrf()
 @app.after_request
 def headers(r):
     r.headers["Cache-Control"]="no-store"
@@ -140,7 +140,7 @@ def record():
         try: add(u,k,ev["title"],body,reference=ref)
         except IntegrityError: return msg("Already registered.")
     elif k=="payment":
-        if title not in ["Tithe","Offering","Donation","Other"] or not ref or not body: abort(400)
+        if title not in ["Tithe","Offering","Donation","Other"] or not ref or not body or ref.upper().startswith("MANAPP-"): abort(400)
         try: add(u,k,title,body,status="pending",amount=money(),currency=currency(),reference=ref)
         except IntegrityError: return msg("That transaction reference was already submitted.")
     elif k=="chat":
@@ -195,7 +195,7 @@ def manifest():
 @app.get("/icon.svg")
 def icon(): return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="100" fill="#10243e"/><path d="M256 94v264M157 192h198" stroke="#e7b66d" stroke-width="36" stroke-linecap="round"/><path d="M112 382h288" stroke="white" stroke-width="18" stroke-linecap="round"/></svg>',mimetype="image/svg+xml")
 @app.get("/sw.js")
-def sw(): return Response("self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});",mimetype="application/javascript")
+def sw(): return Response("self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('MANApp',{body:'You have church updates. Open MANApp to view them.',icon:'/hub/icon/192.png',tag:'manapp-update'})));self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/services'));});",mimetype="application/javascript")
 
 @app.post("/profile")
 def profile():
@@ -346,7 +346,7 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
 {% elif u.status!='approved' %}<div class="card"><h1>Account {{u.status}}</h1><p>Your church administrator must approve your account before you can enter the workspace.</p></div>
 {% elif u.expires<today %}<div class="card"><h1>Subscription expired</h1><p>Contact Chinenguo Creative Hub to renew your church's subscription.</p></div>
 {% else %}<div class="hero dashboard-hero"><div class="dashboard-identity">{% if u.has_photo %}<img class="avatar avatar-large" src="/profile/photo/{{u.id}}" alt="Your profile photo">{% else %}<div class="avatar avatar-large initials">{{u.name[:1]|upper}}</div>{% endif %}<div><span class="pill">{{u.role}}</span><h1>Welcome, {{u.name}}</h1></div></div><p>{{u.church_name}} · {{today}} · Subscription through {{u.expires}}</p>{% if u.role=='admin' %}<p>Church invitation code: <b>{{u.code}}</b> — share with your members.</p>{% endif %}</div>
-<nav><a href="/hub">Church hub &amp; QR ID</a><a href="#overview">Overview</a><a href="#profile">My profile</a><a href="#actions">Services</a><a href="#updates">Updates & records</a>{% if u.role=='admin' %}<a href="#members">Members</a>{% endif %}</nav>
+<nav><a href="/hub">Church hub &amp; QR ID</a><a href="/services">Giving, alerts &amp; live rooms</a><a href="#overview">Overview</a><a href="#profile">My profile</a><a href="#actions">Services</a><a href="#updates">Updates & records</a>{% if u.role=='admin' %}<a href="#members">Members</a>{% endif %}</nav>
 {% macro chart(rows,style='teal',empty='No records yet') %}<div class="chart-bars">{% for item in rows %}<div class="chart-row"><div class="chart-label"><span>{{item.label}}</span><b>{{item.value}}</b></div><div class="bar-track"><div class="bar-fill {{style}}" style="width:{{item.pct}}%"></div></div></div>{% else %}<p class="empty-chart">{{empty}}</p>{% endfor %}</div>{% endmacro %}
 <section id="overview">
 {% if analytics %}<div class="section-heading"><div><div class="section-kicker">CHURCH INTELLIGENCE</div><h2>Analytics overview</h2><p class="muted">Live figures from your church records · {{today}}</p></div><span class="live-tag">● Database records</span></div>{% endif %}
@@ -379,6 +379,8 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
 {% endif %}</main><footer>MANApp · A product of Chinenguo Creative Hub · Zimbabwe</footer><script>if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});</script></body></html>"""
 from church_hub import register_hub
 register_hub(app, db, q, one, active, user, field, today, uid, msg)
+from church_services import register_services
+register_services(app, db, q, one, active, field, today, uid, money)
 
 if __name__=="__main__":
     app.run(host="0.0.0.0",port=int(os.environ.get("PORT","8000")))
