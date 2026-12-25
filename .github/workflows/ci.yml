@@ -11,5 +11,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -m compileall -q app.py church_hub.py church_services.py test_hub.py test_services.py
+      - run: python -m compileall -q app.py church_hub.py church_services.py test_hub.py test_services.py test_auth.py manapp_branding.py test_branding.py
       - run: python -m unittest discover -v
