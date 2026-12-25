@@ -2,6 +2,7 @@ package com.chinenguo.manapp;
 
 import android.Manifest;
 import android.app.Activity;
+import android.os.Build;
 import android.app.DownloadManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -12,6 +13,7 @@ import android.webkit.*;
 import android.widget.Toast;
 
 public class MainActivity extends Activity {
+    static volatile boolean foreground=false;
     private static final String HOME = "https://manapp-church-zimbabwe.onrender.com/";
     private static final String HOST = "manapp-church-zimbabwe.onrender.com";
     private WebView web;
@@ -28,6 +30,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -37,6 +40,9 @@ public class MainActivity extends Activity {
                     try { startActivity(new Intent(Intent.ACTION_VIEW,u)); } catch(Exception e) { Toast.makeText(MainActivity.this,"No browser available",Toast.LENGTH_SHORT).show(); }
                 }
                 return true;
+            }
+            @Override public void onPageFinished(WebView view,String url) {
+                if(own(Uri.parse(url))){CookieManager.getInstance().flush();AlertJob.schedule(MainActivity.this);AlertJob.refresh(MainActivity.this);}
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
                 if(r.isForMainFrame()) Toast.makeText(MainActivity.this,"Connection unavailable. Check internet and reopen MANApp.",Toast.LENGTH_LONG).show();
@@ -73,8 +79,13 @@ public class MainActivity extends Activity {
                 Toast.makeText(this,"Download started",Toast.LENGTH_SHORT).show();
             }catch(Exception e){Toast.makeText(this,"Download unavailable; use Chrome.",Toast.LENGTH_LONG).show();}
         });
-        if(state==null)web.loadUrl(HOME);else web.restoreState(state);
+        if(state==null)web.loadUrl(getIntent().getBooleanExtra("alerts",false)?HOME+"services#alerts":HOME);else web.restoreState(state);
+        AlertJob.channel(this);
+        if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},43);
     }
+    @Override protected void onResume(){super.onResume();foreground=true;AlertJob.schedule(this);}
+    @Override protected void onPause(){foreground=false;CookieManager.getInstance().flush();super.onPause();}
+    @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);if(intent.getBooleanExtra("alerts",false)&&web!=null)web.loadUrl(HOME+"services#alerts");}
     @Override protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);web.saveState(b);}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==41&&chooser!=null){chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result,data));chooser=null;}}
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){super.onRequestPermissionsResult(request,permissions,results);if(request==42&&camera!=null){if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)camera.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});else camera.deny();camera=null;}}

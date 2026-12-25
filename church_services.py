@@ -1,5 +1,6 @@
 """Optional integrations, notification inbox and moderated video room directory."""
 import os, json, hashlib, hmac, datetime, decimal, re, secrets
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse, parse_qsl, parse_qs
 import requests
 from sqlalchemy import text
@@ -69,6 +70,7 @@ def register_services(app,db,q,one,active,field,today,uid,money):
             "CREATE TABLE IF NOT EXISTS gateway_gifts (reference TEXT PRIMARY KEY, church TEXT NOT NULL REFERENCES churches(id), member TEXT NOT NULL REFERENCES users(id), category TEXT NOT NULL, amount BIGINT NOT NULL, status TEXT NOT NULL, poll TEXT NOT NULL DEFAULT '', checkout TEXT NOT NULL DEFAULT '', provider_reference TEXT NOT NULL DEFAULT '', created TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS alert_seen (member TEXT NOT NULL REFERENCES users(id), alert TEXT NOT NULL, PRIMARY KEY(member,alert))",
             "CREATE TABLE IF NOT EXISTS alert_preferences (member TEXT PRIMARY KEY REFERENCES users(id), sms INTEGER NOT NULL DEFAULT 0, phone TEXT NOT NULL DEFAULT '', push TEXT NOT NULL DEFAULT '')",
+            "CREATE TABLE IF NOT EXISTS push_event_deliveries (member TEXT NOT NULL REFERENCES users(id), alert TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(member,alert))",
             "CREATE TABLE IF NOT EXISTS alert_deliveries (member TEXT NOT NULL REFERENCES users(id), day TEXT NOT NULL, channel TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(member,day,channel))",
             "CREATE TABLE IF NOT EXISTS video_rooms (id TEXT PRIMARY KEY, church TEXT NOT NULL REFERENCES churches(id), title TEXT NOT NULL, url TEXT NOT NULL, day TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0)"
         ]: c.execute(text(sql))
@@ -165,7 +167,10 @@ def register_services(app,db,q,one,active,field,today,uid,money):
                 if not push_endpoint(sub["endpoint"]) or not isinstance(sub["keys"]["p256dh"],str) or not isinstance(sub["keys"]["auth"],str): raise ValueError()
                 clean=json.dumps(dict(endpoint=sub["endpoint"],keys=dict(p256dh=sub["keys"]["p256dh"],auth=sub["keys"]["auth"])))
             except (ValueError,KeyError,TypeError): abort(400)
-            q("INSERT INTO alert_preferences(member,push) VALUES(:m,:p) ON CONFLICT(member) DO UPDATE SET push=excluded.push",m=u["id"],p=clean)
+            with db.begin() as conn:
+                conn.execute(text("INSERT INTO alert_preferences(member,push) VALUES(:m,:p) ON CONFLICT(member) DO UPDATE SET push=excluded.push"),dict(m=u["id"],p=clean))
+                for item in notify_items(u):
+                    conn.execute(text("INSERT INTO push_event_deliveries(member,alert,status) VALUES(:m,:a,\x27baseline\x27) ON CONFLICT(member,alert) DO NOTHING"),dict(m=u["id"],a=item["id"]))
         elif action=="push_off":
             q("UPDATE alert_preferences SET push='' WHERE member=:m",m=u["id"])
         elif action=="room":
@@ -226,6 +231,54 @@ def register_services(app,db,q,one,active,field,today,uid,money):
         except (ValueError,KeyError): abort(400)
         except requests.RequestException: abort(503)
         return "OK"
+
+    def dispatch_event_push(church):
+        """Deliver newly committed alert events to opted-in browser subscribers.
+        One generic, privacy-preserving OS notification per member per batch.
+        Failures are recorded; never fail the originating church action."""
+        private=os.environ.get("VAPID_PRIVATE_KEY"); subject=os.environ.get("VAPID_SUBJECT")
+        if not private or not subject: return
+        recipients=q("SELECT u.*,p.push FROM users u JOIN alert_preferences p ON p.member=u.id JOIN churches c ON c.id=u.church WHERE u.church=:c AND u.status='approved' AND c.expires>=:d AND p.push!=''",c=church,d=today())
+        jobs=[]
+        for u in recipients:
+            try:
+                sub=json.loads(u["push"])
+                if not push_endpoint(sub["endpoint"]): continue
+                unseen={r["alert"] for r in q("SELECT alert FROM alert_seen WHERE member=:m",m=u["id"])}
+                # claim before sending, including only new, unread actionable items
+                claimed=[]
+                with db.begin() as conn:
+                    for i in notify_items(u):
+                        if i["kind"]=="scripture" or i["id"] in unseen: continue
+                        row=conn.execute(text("INSERT INTO push_event_deliveries(member,alert,status) VALUES(:m,:a,'attempted') ON CONFLICT(member,alert) DO NOTHING"),dict(m=u["id"],a=i["id"]))
+                        if row.rowcount: claimed.append(i["id"])
+                if claimed: jobs.append((u["id"],sub,claimed))
+            except Exception: app.logger.warning("Could not prepare an opted-in browser notification")
+        def send(job):
+            mid,sub,ids=job
+            status="submitted"
+            try:
+                from pywebpush import webpush
+                webpush(subscription_info=sub,data="MANApp",vapid_private_key=private,vapid_claims={"sub":subject},ttl=3600,timeout=4)
+            except Exception:
+                status="failed_or_uncertain"
+            try:
+                with db.begin() as conn:
+                    for aid in ids:
+                        conn.execute(text("UPDATE push_event_deliveries SET status=:s WHERE member=:m AND alert=:a"),dict(s=status,m=mid,a=aid))
+            except Exception: app.logger.warning("Unable to record web push delivery status")
+        if jobs:
+            with ThreadPoolExecutor(max_workers=12) as executor:
+                list(executor.map(send,jobs))
+    @app.after_request
+    def on_church_change(response):
+        if request.method=="POST" and response.status_code in (302,303) and request.endpoint in ("account","member","record","review","hub_action"):
+            try:
+                actor=one("SELECT church FROM users WHERE id=:m",m=session.get("uid",""))
+                if actor: dispatch_event_push(actor["church"])
+            except Exception: app.logger.warning("Church update saved; browser push delivery could not be completed")
+        return response
+
     @app.cli.command("deliver-notifications")
     def deliver_notifications():
         """Run once daily from a configured cron service. Explicit opt-ins only; do not retry ambiguous delivery."""
@@ -258,7 +311,7 @@ FORM="""{% macro start(action) %}<form method="post" action="/services/action"><
 SERVICES=STYLE+HEADER+FORM+"""<main><div class="hero"><small style="color:#ff6670">CONNECTED CHURCH</small><h1>Giving, alerts & live rooms</h1><p>{{u.church_name}} · {{u.name}}</p></div>{% if notice %}<section role="status">{{notice}}</section>{% endif %}<nav><a href="/hub">Church hub</a><a href="#alerts">Alerts</a><a href="#give">Online giving</a><a href="#watch">Watch & meet</a></nav>
 <section id="alerts"><h2>Notification centre</h2><p>New messages, approvals and church updates appear here automatically. Use the sound button in the top bar to enable or mute alerts.</p><p>Daily scripture (World English Bible), service reminders and church news are generated automatically in this inbox. Only you see your personal celebrations.</p>{{start('read')}}<button>Mark all as read</button></form>{% for i in alerts %}<article><span class="tag">{{'Read' if i.id in seen else 'New'}}</span><h3>{{i.title}}</h3><p>{{i.body}}</p><small>{{i.day}}</small> <a href="{{i.link}}">Open</a></article>{% endfor %}
 <h3>Notification preferences</h3>{{start('sms')}}<label>Mobile number<input name="phone" value="{{prefs.phone or ''}}" placeholder="+263..."></label><label>SMS daily updates<select name="consent"><option value="no">Off</option><option value="yes" {% if prefs.sms %}selected{% endif %}>Opt in</option></select></label><button>Save SMS preference</button></form><small>{{'SMS provider configured; delivery requires the scheduled worker.' if sms_ready else 'SMS provider not activated. No messages will be sent.'}}</small>
-{% if vapid %}<p><button type="button" id="push-on">Enable web push on this device</button></p>{{start('push_off')}}<button>Disable web push</button></form><p id="push-status" role="status"></p>{% else %}<p>Web push not activated; in-app alerts work now.</p>{% endif %}</section>
+{% if vapid %}<p><button type="button" id="push-on">Enable background browser notifications</button></p>{{start('push_off')}}<button>Disable background browser notifications</button></form><p id="push-status" role="status"></p>{% else %}<p>Background browser alerts are not configured. In-app alerts remain available.</p>{% endif %}</section>
 <section id="give"><h2>Secure online giving</h2>{% if gateway %}<p>Paynow hosted checkout · USD. Confirm the church name and amount before paying. Payment methods depend on the church's merchant account.</p><form method="post" action="/gateway/paynow/start"><input type="hidden" name="csrf" value="{{csrf}}"><label>Giving type<select name="category"><option>Tithe</option><option>Offering</option><option>Donation</option><option>Other</option></select></label><label>USD amount<input type="number" name="amount" min="0.01" step="0.01" required></label><button>Continue to Paynow</button></form>{% else %}<p>Online checkout is disabled until this church has its own verified merchant account, production database and secure configuration. No real funds are collected.</p>{% endif %}<a class="btn" href="/hub/export/giving">Download approved giving statement</a> <a href="/#actions">Manual giving records</a>{% for g in gifts %}<article><b>{{g.category}} · USD {{'%.2f'|format(g.amount/100)}}</b><p>{{g.name}} · {{g.status}}</p><small>{{g.reference}}</small>{% if gateway and g.poll %}<form method="post" action="/gateway/paynow/check"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="reference" value="{{g.reference}}"><button>Verify payment status</button></form>{% endif %}{% if gateway and g.checkout and g.status=='created' and g.member==u.id %}<a href="{{g.checkout}}" rel="noopener noreferrer">Resume checkout</a>{% endif %}</article>{% endfor %}</section>
 <section id="watch"><h2>Live services & sermons</h2>{% for b in broadcasts %}<article><h3>{{b.title}}</h3><p>{{b.body}}</p>{% if b.youtube %}<iframe title="{{b.title}}" width="100%" height="280" style="border:0;max-width:700px" src="https://www.youtube-nocookie.com/embed/{{b.youtube}}" allow="accelerometer; encrypted-media; picture-in-picture; fullscreen" allowfullscreen loading="lazy" referrerpolicy="strict-origin-when-cross-origin"></iframe>{% endif %}{% if b.link %}<p><a href="{{b.link}}" target="_blank" rel="noopener noreferrer">Open broadcast</a></p>{% endif %}</article>{% else %}<p>No streams published. Leadership can publish a YouTube live link or sermon from the church hub.</p>{% endfor %}
 <h2>Video meeting rooms</h2><p>Rooms use Jitsi Meet, an external provider. The host may be asked to sign in. Use the provider's lobby and password controls; do not use public rooms for confidential pastoral discussions. Closing a listing does not terminate an external meeting.</p>{% if staff %}{{start('room')}}<label>Meeting title<input name="title" required></label><label>Date<input type="date" name="day" value="{{today}}" required></label><button>Create meeting room</button></form>{% endif %}{% for r in rooms %}<article><h3>{{r.title}}</h3><p>{{r.day}}</p><a class="btn" href="{{r.url}}" target="_blank" rel="noopener noreferrer">Join video room</a>{% if staff %}{{start('close_room')}}<input type="hidden" name="id" value="{{r.id}}"><button>Close listing</button></form>{% endif %}</article>{% else %}<p>No active meeting rooms.</p>{% endfor %}</section></main>"""+FOOT+"""{% if vapid %}<script>

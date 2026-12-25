@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 app=Flask(__name__)
 app.secret_key=os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),MAX_CONTENT_LENGTH=3*1024*1024)
+app.config.update(PERMANENT_SESSION_LIFETIME=datetime.timedelta(days=14),SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),MAX_CONTENT_LENGTH=3*1024*1024)
 url=os.environ.get("DATABASE_URL","sqlite:///manapp.sqlite3")
 if url.startswith("postgres://"): url=url.replace("postgres://","postgresql+psycopg://",1)
 elif url.startswith("postgresql://"): url=url.replace("postgresql://","postgresql+psycopg://",1)
@@ -99,7 +99,7 @@ def account():
         if not u or not check_password_hash(u["pw"],pw):
             return msg("Sign-in failed. Check your email, password and church code if entered. If your church was created before the hosting storage reset, ask the administrator to re-register it.")
         if u["status"]=="disabled": return msg("Your account is disabled. Contact your church administrator.")
-        session.clear(); session["uid"]=u["id"]; session["csrf"]=secrets.token_hex(24); return redirect("/")
+        session.clear(); session.permanent=True; session["uid"]=u["id"]; session["csrf"]=secrets.token_hex(24); return redirect("/")
     name=field("name")
     if not name: return msg("Enter your name.")
     try:
@@ -111,7 +111,7 @@ def account():
             with db.begin() as c:
                 c.execute(text("INSERT INTO churches VALUES(:id,:n,:code,:ex)"),dict(id=cid,n=church,code=code,ex=expires))
                 c.execute(text("INSERT INTO users(id,church,name,email,pw,role,status) VALUES(:id,:c,:n,:e,:p,'admin','approved')"),dict(id=aid,c=cid,n=name,e=email,p=generate_password_hash(pw)))
-            session.clear(); session["uid"]=aid; session["csrf"]=secrets.token_hex(24)
+            session.clear(); session.permanent=True; session["uid"]=aid; session["csrf"]=secrets.token_hex(24)
         elif action=="join":
             ch=one("SELECT * FROM churches WHERE code=:c",c=code)
             if not ch: return msg("Invitation code not found. Ask your administrator for the current code or invitation link. Codes from a lost temporary database cannot be recovered automatically.")
@@ -119,12 +119,15 @@ def account():
             if role not in ["member","pastor"]: abort(400)
             aid=uid()
             q("INSERT INTO users(id,church,name,email,pw,role,status) VALUES(:id,:c,:n,:e,:p,:r,'pending')",id=aid,c=ch["id"],n=name,e=email,p=generate_password_hash(pw),r=role)
-            session.clear(); session["uid"]=aid; session["csrf"]=secrets.token_hex(24)
+            session.clear(); session.permanent=True; session["uid"]=aid; session["csrf"]=secrets.token_hex(24)
         else: abort(400)
     except IntegrityError: return msg("This email is already registered in the church. Sign in instead of registering again.")
     return redirect("/")
 @app.post("/logout")
-def logout(): session.clear(); return redirect("/")
+def logout():
+    u=user()
+    if u: q("UPDATE alert_preferences SET push=\x27\x27 WHERE member=:m",m=u["id"])
+    session.clear(); return redirect("/")
 @app.post("/member")
 def member():
     u=active()
@@ -211,7 +214,7 @@ def manifest():
 @app.get("/icon.svg")
 def icon(): return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="100" fill="#18181d"/><path d="M256 94v264M157 192h198" stroke="#ee2637" stroke-width="36" stroke-linecap="round"/><path d="M112 382h288" stroke="white" stroke-width="18" stroke-linecap="round"/></svg>',mimetype="image/svg+xml")
 @app.get("/sw.js")
-def sw(): return Response("self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('MANApp',{body:'You have church updates. Open MANApp to view them.',icon:'/hub/icon/192.png',tag:'manapp-update'})));self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/services'));});",mimetype="application/javascript")
+def sw(): return Response("self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('MANApp',{body:'You have church updates. Open MANApp to view them.',icon:'/hub/icon/192.png',tag:'manapp-update',renotify:true,vibrate:[120,80,120],data:{url:'/services#alerts'}})));self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/services#alerts'));});",mimetype="application/javascript")
 
 @app.post("/profile")
 def profile():
