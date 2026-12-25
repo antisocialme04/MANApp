@@ -1,4 +1,4 @@
-import os, secrets, uuid, datetime, decimal, io, base64
+import os, secrets, uuid, datetime, decimal, io, base64, re, unicodedata
 from PIL import Image, ImageOps, UnidentifiedImageError
 from flask import Flask, request, session, redirect, render_template_string, abort, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -46,7 +46,14 @@ def active():
     if u["expires"]<today(): abort(403,"Church subscription expired. Contact Chinenguo Creative Hub.")
     return u
 def csrf():
-    if not secrets.compare_digest(session.get("csrf","!"),request.form.get("csrf","")): abort(400)
+    if not secrets.compare_digest(session.get("csrf","!"),request.form.get("csrf","")): abort(400,"Your session expired. Reopen MANApp and submit again.")
+def invitation_code(value):
+    value=unicodedata.normalize("NFKC",value).upper()
+    return re.sub(r"[\s\-\u200b\u200c\u200d\ufeff]+","",value)
+@app.get("/join/<code>")
+def invite_link(code):
+    from flask import url_for
+    return redirect(url_for("home",mode="join",code=invitation_code(code)))
 @app.before_request
 def guard():
     if "csrf" not in session: session["csrf"]=secrets.token_hex(24)
@@ -77,12 +84,21 @@ def account():
     action=field("action")
     if action in ["login","join","create"]: session["account_mode"]=action
     email=field("email").lower()
-    pw=field("password",128)
+    pw=request.form.get("password","")
+    if len(pw)>128: return msg("Password must be at most 128 characters.")
     if "@" not in email or len(pw)<8: return msg("Enter a valid email and a password of at least 8 characters.")
-    code=field("code").upper()
+    code=invitation_code(field("code"))
+    session["account_code"]=code
     if action=="login":
-        u=one("SELECT u.* FROM users u JOIN churches c ON c.id=u.church WHERE c.code=:code AND u.email=:e",code=code,e=email)
-        if not u or not check_password_hash(u["pw"],pw): return msg("Invalid church code, email or password.")
+        if code:
+            u=one("SELECT u.* FROM users u JOIN churches c ON c.id=u.church WHERE c.code=:code AND u.email=:e",code=code,e=email)
+        else:
+            candidates=q("SELECT * FROM users WHERE email=:e LIMIT 2",e=email)
+            if len(candidates)>1: return msg("This email is registered in multiple churches. Enter your church invitation code to sign in.")
+            u=candidates[0] if candidates else None
+        if not u or not check_password_hash(u["pw"],pw):
+            return msg("Sign-in failed. Check your email, password and church code if entered. If your church was created before the hosting storage reset, ask the administrator to re-register it.")
+        if u["status"]=="disabled": return msg("Your account is disabled. Contact your church administrator.")
         session.clear(); session["uid"]=u["id"]; session["csrf"]=secrets.token_hex(24); return redirect("/")
     name=field("name")
     if not name: return msg("Enter your name.")
@@ -95,17 +111,17 @@ def account():
             with db.begin() as c:
                 c.execute(text("INSERT INTO churches VALUES(:id,:n,:code,:ex)"),dict(id=cid,n=church,code=code,ex=expires))
                 c.execute(text("INSERT INTO users(id,church,name,email,pw,role,status) VALUES(:id,:c,:n,:e,:p,'admin','approved')"),dict(id=aid,c=cid,n=name,e=email,p=generate_password_hash(pw)))
-            session["uid"]=aid
+            session.clear(); session["uid"]=aid; session["csrf"]=secrets.token_hex(24)
         elif action=="join":
             ch=one("SELECT * FROM churches WHERE code=:c",c=code)
-            if not ch: return msg("Church code not found.")
+            if not ch: return msg("Invitation code not found. Ask your administrator for the current code or invitation link. Codes from a lost temporary database cannot be recovered automatically.")
             role=field("role")
             if role not in ["member","pastor"]: abort(400)
             aid=uid()
             q("INSERT INTO users(id,church,name,email,pw,role,status) VALUES(:id,:c,:n,:e,:p,:r,'pending')",id=aid,c=ch["id"],n=name,e=email,p=generate_password_hash(pw),r=role)
-            session["uid"]=aid
+            session.clear(); session["uid"]=aid; session["csrf"]=secrets.token_hex(24)
         else: abort(400)
-    except IntegrityError: return msg("Account already exists.")
+    except IntegrityError: return msg("This email is already registered in the church. Sign in instead of registering again.")
     return redirect("/")
 @app.post("/logout")
 def logout(): session.clear(); return redirect("/")
@@ -303,6 +319,7 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
 {% if trial %}<div class="warning"><b>Hosted trial only.</b> Storage may reset on restart. Do not enter real personal, financial or prayer information. No money is transferred by this app.</div>{% endif %}
 {% if notice %}<div class="warning" role="status">{{notice}}</div>{% endif %}
 {% if not u %}
+{% set prefill=request.args.get("code",session.pop("account_code","")) %}
 {% set mode=request.args.get('mode',session.pop('account_mode','login')) %}
 {% if mode not in ['login','join','create'] %}{% set mode='login' %}{% endif %}
 <div class="welcome-shell">
@@ -330,7 +347,7 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
   {% if mode=='create' %}<div class="trial-note">14-day evaluation · Subscription activation is manual.</div>{% endif %}
   <form method="post" action="/account" class="unified-form">{{token()}}<input type="hidden" name="action" value="{{mode}}">
     {% if mode!='login' %}<label for="full-name">Full name</label><input id="full-name" name="name" autocomplete="name" placeholder="Your full name" required maxlength="200">{% endif %}
-    {% if mode=='create' %}<label for="church-name">Church name</label><input id="church-name" name="church" placeholder="Name of your ministry" required maxlength="200">{% else %}<label for="church-code">Church invitation code</label><input id="church-code" name="code" placeholder="Enter your church code" autocapitalize="characters" spellcheck="false" required maxlength="200">{% endif %}
+    {% if mode=='create' %}<label for="church-name">Church name</label><input id="church-name" name="church" placeholder="Name of your ministry" required maxlength="200">{% else %}<label for="church-code">Church invitation code {{ "(optional for sign in)" if mode=="login" else "" }}</label><input id="church-code" name="code" value="{{prefill}}" placeholder="Enter your church code" autocapitalize="characters" spellcheck="false" {% if mode=="join" %}required{% endif %} maxlength="200">{% endif %}
     <label for="email">Email address</label><input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
     <label for="password">Password</label><div class="password-wrap"><input id="password" name="password" type="password" autocomplete="{{'current-password' if mode=='login' else 'new-password'}}" placeholder="{{'Enter your password' if mode=='login' else 'At least 8 characters'}}" minlength="8" maxlength="128" required><button type="button" id="toggle-password" aria-label="Show password" aria-pressed="false">Show</button></div>
     {% if mode=='join' %}<label for="role">Account type</label><select id="role" name="role"><option value="member">Church member</option><option value="pastor">Pastor (requires approval)</option></select>{% endif %}
@@ -343,9 +360,9 @@ body:has(.welcome-shell){background:#eef2f7}body:has(.welcome-shell) header{back
  </div>
 </div>
 <script>(function(){const b=document.getElementById('toggle-password'),p=document.getElementById('password');if(b&&p)b.addEventListener('click',function(){const show=p.type==='password';p.type=show?'text':'password';b.textContent=show?'Hide':'Show';b.setAttribute('aria-label',show?'Hide password':'Show password');b.setAttribute('aria-pressed',String(show));});})();</script>
-{% elif u.status!='approved' %}<div class="card"><h1>Account {{u.status}}</h1><p>Your church administrator must approve your account before you can enter the workspace.</p></div>
+{% elif u.status!='approved' %}<div class="card"><h1>Account {{u.status}}</h1><p>Your church administrator must approve your account before you can enter the workspace.</p><p>Church: {{u.church_name}}</p><a class="btn" href="/">Refresh approval status</a></div>
 {% elif u.expires<today %}<div class="card"><h1>Subscription expired</h1><p>Contact Chinenguo Creative Hub to renew your church's subscription.</p></div>
-{% else %}<div class="hero dashboard-hero"><div class="dashboard-identity">{% if u.has_photo %}<img class="avatar avatar-large" src="/profile/photo/{{u.id}}" alt="Your profile photo">{% else %}<div class="avatar avatar-large initials">{{u.name[:1]|upper}}</div>{% endif %}<div><span class="pill">{{u.role}}</span><h1>Welcome, {{u.name}}</h1></div></div><p>{{u.church_name}} · {{today}} · Subscription through {{u.expires}}</p>{% if u.role=='admin' %}<p>Church invitation code: <b>{{u.code}}</b> — share with your members.</p>{% endif %}</div>
+{% else %}<div class="hero dashboard-hero"><div class="dashboard-identity">{% if u.has_photo %}<img class="avatar avatar-large" src="/profile/photo/{{u.id}}" alt="Your profile photo">{% else %}<div class="avatar avatar-large initials">{{u.name[:1]|upper}}</div>{% endif %}<div><span class="pill">{{u.role}}</span><h1>Welcome, {{u.name}}</h1></div></div><p>{{u.church_name}} · {{today}} · Subscription through {{u.expires}}</p>{% if u.role=='admin' %}<p>Church invitation code: <b id="invite-code">{{u.code}}</b></p><p><button type="button" id="copy-invite" style="max-width:260px">Copy invitation link</button> <a class="btn" href="/join/{{u.code}}">Open invitation form</a></p><script>document.getElementById("copy-invite").onclick=async()=>{const link=location.origin+"/join/"+document.getElementById("invite-code").textContent;try{await navigator.clipboard.writeText(link);document.getElementById("copy-invite").textContent="Copied invitation link"}catch(e){window.prompt("Copy this invitation link",link)}};</script>{% endif %}</div>
 <nav><a href="/hub">Church hub &amp; QR ID</a><a href="/services">Giving, alerts &amp; live rooms</a><a href="#overview">Overview</a><a href="#profile">My profile</a><a href="#actions">Services</a><a href="#updates">Updates & records</a>{% if u.role=='admin' %}<a href="#members">Members</a>{% endif %}</nav>
 {% macro chart(rows,style='teal',empty='No records yet') %}<div class="chart-bars">{% for item in rows %}<div class="chart-row"><div class="chart-label"><span>{{item.label}}</span><b>{{item.value}}</b></div><div class="bar-track"><div class="bar-fill {{style}}" style="width:{{item.pct}}%"></div></div></div>{% else %}<p class="empty-chart">{{empty}}</p>{% endfor %}</div>{% endmacro %}
 <section id="overview">
